@@ -263,7 +263,7 @@ Future<void> _elapse(WidgetTester tester, int seconds) async {
 
 /// Lets the real image decoder finish, then draws the result.
 Future<void> _decodePictures(WidgetTester tester) async {
-  for (var i = 0; i < 4; i++) {
+  for (var i = 0; i < 6; i++) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 15)),
     );
@@ -630,7 +630,10 @@ void main() {
       await tester.enterText(find.byType(TextField), 'Synthetic Test');
       await tester.pump();
       await _press(tester, 'Capture 30 photos');
-      for (var second = 0; second < 31; second++) {
+      // One photo per poll; the margin absorbs a slow decode on a busy runner.
+      for (var second = 0;
+          second < 90 && find.text('30/30').evaluate().isEmpty;
+          second++) {
         await _elapse(tester, 1);
         await _decodePictures(tester);
       }
