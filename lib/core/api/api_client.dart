@@ -156,4 +156,30 @@ class ApiClient {
     );
     return (result as Map<String, dynamic>?) ?? const {};
   }
+
+  Future<Map<String, dynamic>> uploadImages(
+    String path, {
+    required String name,
+    required List<List<int>> images,
+  }) async {
+    final result = await _send(() async {
+      final request = http.MultipartRequest('POST', _uri(path));
+      final headers = await _headers()
+        ..remove('Content-Type');
+      request.headers.addAll(headers);
+      request.followRedirects = false;
+      request.fields['name'] = name;
+      for (var i = 0; i < images.length; i++) {
+        request.files.add(
+          http.MultipartFile.fromBytes(
+            'images',
+            images[i],
+            filename: 'sample-${i + 1}.jpg',
+          ),
+        );
+      }
+      return http.Response.fromStream(await _http.send(request));
+    });
+    return result as Map<String, dynamic>;
+  }
 }

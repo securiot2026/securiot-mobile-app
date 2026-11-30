@@ -59,6 +59,19 @@ class DeviceControlRepository {
     return LatestFrame.fromJson(json);
   }
 
+  Future<int> enrollFace(
+    String deviceId,
+    String name,
+    List<List<int>> images,
+  ) async {
+    final result = await _api.uploadImages(
+      'devices/$deviceId/faces',
+      name: name,
+      images: images,
+    );
+    return result['accepted_images'] as int;
+  }
+
   Future<Occupancy> getOccupancy(String deviceId) async {
     final json = await _api.getOne('devices/$deviceId/occupancy');
     return Occupancy.fromJson(json);

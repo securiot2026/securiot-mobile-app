@@ -44,6 +44,27 @@ Future<ApiException> _thrownBy(ApiClient client) async {
 }
 
 void main() {
+  test('face enrollment uploads thirty images with the current bearer token', () async {
+    final client = ApiClient(
+      httpClient: MockClient((request) async {
+        expect(request.method, 'POST');
+        expect(request.url.path, endsWith('/devices/camera/faces'));
+        expect(request.headers['authorization'], 'Bearer test-token');
+        expect(request.headers['content-type'], startsWith('multipart/form-data;'));
+        expect(request.body, contains('Synthetic Test'));
+        expect(RegExp(r'name="images"').allMatches(request.body), hasLength(30));
+        return http.Response('{"accepted_images":27}', 201);
+      }),
+      storage: _FakeStorage(),
+    );
+    final result = await client.uploadImages(
+      'devices/camera/faces',
+      name: 'Synthetic Test',
+      images: List.generate(30, (index) => [index]),
+    );
+    expect(result['accepted_images'], 27);
+  });
+
   group('ApiClient error mapping', () {
     test('400 with "edgeUrl not configured" maps to edgeNotConfigured', () async {
       final e = await _thrownBy(

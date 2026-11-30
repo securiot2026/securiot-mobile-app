@@ -56,6 +56,7 @@ class _FakeRepository extends DeviceControlRepository {
 
   /// The `open` flag of every sendDoor call, in order.
   final List<bool> doorCalls = [];
+  final List<(double, double)> panTiltCalls = [];
 
   /// Statuses returned by successive getCommandStatus calls; the last one
   /// repeats once the list is exhausted.
@@ -82,8 +83,10 @@ class _FakeRepository extends DeviceControlRepository {
   }
 
   @override
-  Future<void> sendPanTilt(String deviceId, {required double panDelta, required double tiltDelta}) =>
-      _maybeThrow(panTiltErrors);
+  Future<void> sendPanTilt(String deviceId, {required double panDelta, required double tiltDelta}) {
+    panTiltCalls.add((panDelta, tiltDelta));
+    return _maybeThrow(panTiltErrors);
+  }
 
   @override
   Future<CommandDeliveryStatus> getCommandStatus(String deviceId, String actuator) async {
@@ -275,6 +278,30 @@ void main() {
 
       expect(find.text(_enCommandFailed), findsOneWidget);
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      await _disposeScreen(tester);
+    });
+
+    testWidgets('holding an arrow repeats only after delivery and stops on release', (tester) async {
+      final repository = _FakeRepository(statuses: [
+        CommandDeliveryStatus.pending,
+        CommandDeliveryStatus.delivered,
+      ]);
+      await _pumpScreen(tester, repository);
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byIcon(Icons.keyboard_arrow_left)),
+      );
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(repository.panTiltCalls, [(0, -0.15)]);
+      await _elapse(tester, 1);
+      expect(repository.panTiltCalls, hasLength(1));
+      await _elapse(tester, 1);
+      expect(repository.panTiltCalls, [(0, -0.15), (0, -0.15)]);
+      await gesture.up();
+      await _elapse(tester, 3);
+      expect(repository.panTiltCalls, hasLength(2));
+      await tester.tap(find.byIcon(Icons.keyboard_arrow_up));
+      await _elapse(tester, 3);
+      expect(repository.panTiltCalls, [(0, -0.15), (0, -0.15), (-0.15, 0)]);
       await _disposeScreen(tester);
     });
 
