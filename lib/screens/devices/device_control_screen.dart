@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/api/api_exception.dart';
@@ -12,6 +13,7 @@ import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../models/command_status.dart';
 import '../../providers/auth_provider.dart';
+import 'live_stream_controller.dart';
 
 const _commandStatusPollInterval = Duration(seconds: 1);
 const _commandStatusPollTimeout = Duration(seconds: 10);
@@ -24,8 +26,8 @@ const _panTiltStep = 0.15;
 /// [DeviceControlRepository]. CTRL-05: every send starts a short poll of
 /// the command's delivery status so the operator sees pending -> delivered
 /// feedback rather than silence after pressing a button. FEED-02/05: the
-/// live feed polls on its own timer and always shows a relative "updated
-/// Xs ago" freshness label, never just the raw frame. EXTR-02: the zone
+/// feed plays live video and falls back to polled snapshots, which always
+/// show a relative "updated Xs ago" freshness label. EXTR-02: the zone
 /// occupancy counter polls alongside the feed.
 /// Resolves a user-facing message in the active language, so the text
 /// follows a language switch instead of being frozen at failure time.
@@ -472,6 +474,8 @@ class FacePainter extends CustomPainter {
   }
 }
 
+/// The camera feed: smooth live video by default, snapshots for face
+/// recognition, face enrollment and whenever the stream is unavailable.
 class FeedCard extends StatefulWidget {
   const FeedCard({
     super.key,
@@ -490,7 +494,7 @@ class FeedCard extends StatefulWidget {
   State<FeedCard> createState() => FeedCardState();
 }
 
-class FeedCardState extends State<FeedCard> {
+class FeedCardState extends State<FeedCard> with AutomaticKeepAliveClientMixin {
   static const _pollInterval = Duration(seconds: 1);
   static const _enrollmentSamples = 30;
   final _enrollmentName = TextEditingController();
@@ -502,32 +506,147 @@ class FeedCardState extends State<FeedCard> {
   _LocalizedMessage? _enrollmentMessage;
   Timer? _timer;
 
-  bool _polling = false;
+  /// Grows every time polling stops, so a late snapshot gets discarded.
+  int _pollEpoch = 0;
+  int? _pollingEpoch;
   _LocalizedMessage? _errorMessage;
   LatestFrame? _frame;
   ui.Image? _image;
 
+  late final LiveStreamController _stream;
+  late final AppLifecycleListener _lifecycleListener;
+  bool _foreground = true;
+  bool _paused = false;
+  bool? _reducedMotion;
+  bool _recognition = false;
+  bool _signedOut = false;
+
+  /// Face boxes and enrollment photos only exist on snapshots.
+  bool get _snapshotMode => _recognition || _showEnrollment;
+
+  /// Scrolling the card away must not forget a pause or captured photos.
+  @override
+  bool get wantKeepAlive => true;
+
   @override
   void initState() {
     super.initState();
-    _pollFeed();
-    _timer = Timer.periodic(_pollInterval, (_) => _pollFeed());
+    _stream = LiveStreamController(
+      open: (abortTrigger) => widget.repository.openCameraStream(
+        widget.deviceId,
+        abortTrigger: abortTrigger,
+      ),
+      onStateChanged: _onStreamChanged,
+      onSessionExpired: _endSession,
+    );
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground =
+        lifecycle == null ||
+        lifecycle == AppLifecycleState.resumed ||
+        lifecycle == AppLifecycleState.inactive;
+    _lifecycleListener = AppLifecycleListener(onStateChange: _onLifecycle);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Android reports removed animations and iOS reports reduced motion.
+    // Either one means that nothing plays on its own.
+    final reducedMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        View.of(context).platformDispatcher.accessibilityFeatures.reduceMotion;
+    if (reducedMotion == _reducedMotion) return;
+    _reducedMotion = reducedMotion;
+    if (reducedMotion) _paused = true;
+    _syncFeed();
   }
 
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     _timer?.cancel();
+    _stream.dispose();
     _image?.dispose();
     _enrollmentName.dispose();
     super.dispose();
   }
 
+  /// Matches the stream and the snapshot polling to what the user should see.
+  void _syncFeed() {
+    final visible = _foreground && !_signedOut;
+    final playing = visible && !_paused;
+    if (playing && !_snapshotMode) {
+      _stream.ensureRunning();
+    } else {
+      _stream.stop(keepFrame: _paused && !_snapshotMode);
+    }
+    if (playing && !_stream.isLive) {
+      if (_timer == null) {
+        _timer = Timer.periodic(_pollInterval, (_) => _pollFeed());
+        _pollFeed();
+      }
+      return;
+    }
+    _timer?.cancel();
+    _timer = null;
+    _pollEpoch++;
+    // A paused view still needs one picture to show.
+    if (visible && _paused && _image == null && _stream.image.value == null) {
+      _pollFeed();
+    }
+  }
+
+  void _onStreamChanged() {
+    setState(() {
+      if (_stream.isLive) _dropSnapshot();
+    });
+    _syncFeed();
+  }
+
+  /// Live video replaces the snapshot, which would be stale the next time.
+  void _dropSnapshot() {
+    final previous = _image;
+    _image = null;
+    _frame = null;
+    _errorMessage = null;
+    if (previous != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    }
+  }
+
+  void _onLifecycle(AppLifecycleState state) {
+    // Inactive (a system dialog, the notification shade) keeps playing.
+    if (state == AppLifecycleState.inactive) return;
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground == _foreground) return;
+    setState(() => _foreground = foreground);
+    _syncFeed();
+  }
+
+  void _togglePause() {
+    setState(() => _paused = !_paused);
+    _syncFeed();
+  }
+
+  void _toggleRecognition() {
+    setState(() => _recognition = !_recognition);
+    _syncFeed();
+  }
+
+  Future<void> _endSession() async {
+    if (_signedOut) return;
+    _signedOut = true;
+    _syncFeed();
+    await context.read<AuthProvider>().forceLogoutOnSessionExpired();
+  }
+
   Future<void> _pollFeed() async {
-    if (_polling) return;
-    _polling = true;
+    final epoch = _pollEpoch;
+    if (_pollingEpoch == epoch) return;
+    _pollingEpoch = epoch;
     try {
       final frame = await widget.repository.getLatestFrame(widget.deviceId);
-      if (!mounted) return;
+      if (!mounted || epoch != _pollEpoch) return;
       if (_frame?.capturedAt == frame.capturedAt) {
         if (_errorMessage != null) setState(() => _errorMessage = null);
         return;
@@ -540,10 +659,11 @@ class FeedCardState extends State<FeedCard> {
       } finally {
         codec.dispose();
       }
-      if (!mounted) {
+      if (!mounted || epoch != _pollEpoch) {
         image.dispose();
         return;
       }
+      _stream.discardFrame();
       final previous = _image;
       setState(() {
         _image = image;
@@ -570,21 +690,21 @@ class FeedCardState extends State<FeedCard> {
     } on ApiException catch (e) {
       if (!mounted) return;
       if (e.isAuthError) {
-        _timer?.cancel();
-        await context.read<AuthProvider>().forceLogoutOnSessionExpired();
+        await _endSession();
         return;
       }
+      if (epoch != _pollEpoch) return;
       setState(() {
         _errorMessage = _feedErrorFor(e);
       });
     } on Exception {
-      if (mounted) {
+      if (mounted && epoch == _pollEpoch) {
         setState(
           () => _errorMessage = (l10n) => l10n.t('controlFeedLoadError'),
         );
       }
     } finally {
-      _polling = false;
+      if (_pollingEpoch == epoch) _pollingEpoch = null;
     }
   }
 
@@ -636,16 +756,19 @@ class FeedCardState extends State<FeedCard> {
         TextButton(
           onPressed: _uploading
               ? null
-              : () => setState(() {
-                  _showEnrollment = !_showEnrollment;
-                  if (!_showEnrollment) {
-                    _capturing = false;
-                    _samples.clear();
-                    _sampleBytes = 0;
-                    _enrollmentMessage = null;
-                    _enrollmentName.clear();
-                  }
-                }),
+              : () {
+                  setState(() {
+                    _showEnrollment = !_showEnrollment;
+                    if (!_showEnrollment) {
+                      _capturing = false;
+                      _samples.clear();
+                      _sampleBytes = 0;
+                      _enrollmentMessage = null;
+                      _enrollmentName.clear();
+                    }
+                  });
+                  _syncFeed();
+                },
           child: Text(
             l10n.t(
               _showEnrollment
@@ -678,16 +801,21 @@ class FeedCardState extends State<FeedCard> {
                         _enrollmentName.text.trim().isEmpty ||
                         _image == null
                     ? null
-                    : () => setState(() {
-                        if (_capturing) {
-                          _capturing = false;
-                        } else {
-                          _samples.clear();
-                          _sampleBytes = 0;
-                          _enrollmentMessage = null;
-                          _capturing = true;
-                        }
-                      }),
+                    : () {
+                        setState(() {
+                          if (_capturing) {
+                            _capturing = false;
+                          } else {
+                            _samples.clear();
+                            _sampleBytes = 0;
+                            _enrollmentMessage = null;
+                            _capturing = true;
+                            // Capturing needs moving pictures.
+                            _paused = false;
+                          }
+                        });
+                        _syncFeed();
+                      },
                 child: Text(
                   l10n.t(
                     _capturing
@@ -744,8 +872,113 @@ class FeedCardState extends State<FeedCard> {
     return l10n.updatedSecondsAgo(seconds < 0 ? 0 : seconds);
   }
 
+  Widget _buildSnapshot(AppLocalizations l10n) {
+    final image = _image;
+    if (image != null) {
+      return Semantics(
+        label: l10n.t('controlFeedImageAlt'),
+        image: true,
+        child: FaceOverlay(image: image, faces: _frame!.faces),
+      );
+    }
+    final error = _errorMessage;
+    return Center(
+      child: error == null
+          ? const CircularProgressIndicator(color: AppColors.marca)
+          : Padding(
+              padding: const EdgeInsets.all(AppSpacing.md),
+              child: Text(
+                error(l10n),
+                style: const TextStyle(color: AppColors.alerta),
+              ),
+            ),
+    );
+  }
+
+  /// SC 2.2.2: the pictures move on their own, so they can be paused.
+  Widget _buildFeedControls(AppLocalizations l10n) {
+    final style = OutlinedButton.styleFrom(
+      minimumSize: const Size.square(AppSpacing.xxl),
+    );
+    return Wrap(
+      spacing: AppSpacing.sm,
+      runSpacing: AppSpacing.sm,
+      children: [
+        OutlinedButton.icon(
+          style: style,
+          onPressed: _togglePause,
+          icon: Icon(_paused ? Icons.play_arrow : Icons.pause),
+          label: Text(
+            l10n.t(_paused ? 'controlFeedResume' : 'controlFeedPause'),
+          ),
+        ),
+        OutlinedButton.icon(
+          style: style,
+          // Enrollment needs snapshots, so the choice waits until it closes.
+          onPressed: _showEnrollment ? null : _toggleRecognition,
+          icon: Icon(
+            _snapshotMode ? Icons.videocam_outlined : Icons.face_outlined,
+          ),
+          label: Text(
+            l10n.t(
+              _snapshotMode
+                  ? 'controlFeedShowSmooth'
+                  : 'controlFeedShowRecognition',
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Only the state text is a live region, so screen readers hear changes of
+  /// state and never every frame or every snapshot age.
+  Widget _buildFeedStatus(BuildContext context, AppLocalizations l10n) {
+    final error = _errorMessage;
+    IconData? icon;
+    var color = AppColors.verificado;
+    var state = '';
+    var age = '';
+    if (_paused) {
+      icon = Icons.pause_circle_outline;
+      color = AppColors.textoMute;
+      state = l10n.t('controlFeedPaused');
+    } else if (_stream.isLive) {
+      icon = Icons.videocam;
+      state = l10n.t('controlFeedLive');
+    } else if (_image != null && error != null) {
+      icon = Icons.warning_amber_rounded;
+      color = AppColors.alerta;
+      state = error(l10n);
+    } else if (_image != null) {
+      icon = Icons.photo_camera_outlined;
+      state = l10n.t('controlFeedSnapshots');
+      age = _freshnessLabel(context);
+    }
+    const style = TextStyle(color: AppColors.textoMute, fontSize: 13);
+
+    return Row(
+      children: [
+        if (icon != null) ...[
+          Icon(icon, size: 16, color: color),
+          const SizedBox(width: AppSpacing.xs),
+        ],
+        Expanded(
+          child: Wrap(
+            spacing: AppSpacing.sm,
+            children: [
+              Semantics(liveRegion: true, child: Text(state, style: style)),
+              if (age.isNotEmpty) Text(age, style: style),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final l10n = AppLocalizations.of(context);
 
     return Card(
@@ -771,59 +1004,19 @@ class FeedCardState extends State<FeedCard> {
                 borderRadius: BorderRadius.circular(8),
                 child: ColoredBox(
                   color: Colors.black,
-                  child: _image == null
-                      ? Center(
-                          child: _errorMessage == null
-                              ? const CircularProgressIndicator(
-                                  color: AppColors.marca,
-                                )
-                              : Padding(
-                                  padding: const EdgeInsets.all(AppSpacing.md),
-                                  child: Text(
-                                    _errorMessage!(l10n),
-                                    style: const TextStyle(
-                                      color: AppColors.alerta,
-                                    ),
-                                  ),
-                                ),
+                  child: _stream.image.value != null
+                      ? LiveVideo(
+                          image: _stream.image,
+                          quarterTurns: _stream.quarterTurns,
                         )
-                      : Semantics(
-                          label: l10n.t('controlFeedImageAlt'),
-                          image: true,
-                          child: FaceOverlay(
-                            image: _image!,
-                            faces: _frame!.faces,
-                          ),
-                        ),
+                      : _buildSnapshot(l10n),
                 ),
               ),
             ),
             const SizedBox(height: AppSpacing.sm),
+            _buildFeedControls(l10n),
             _buildEnrollment(l10n),
-            Semantics(
-              liveRegion: true,
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.circle,
-                    size: 10,
-                    color: AppColors.verificado,
-                  ),
-                  const SizedBox(width: AppSpacing.xs),
-                  Expanded(
-                    child: Text(
-                      _image != null && _errorMessage != null
-                          ? _errorMessage!(l10n)
-                          : _freshnessLabel(context),
-                      style: const TextStyle(
-                        color: AppColors.textoMute,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            _buildFeedStatus(context, l10n),
             const SizedBox(height: AppSpacing.sm),
             Semantics(
               liveRegion: true,
@@ -840,6 +1033,35 @@ class FeedCardState extends State<FeedCard> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The live picture. Only this subtree rebuilds per frame, and screen readers
+/// find one labelled image that never announces frames.
+class LiveVideo extends StatelessWidget {
+  const LiveVideo({super.key, required this.image, required this.quarterTurns});
+
+  final ValueListenable<ui.Image?> image;
+  final int quarterTurns;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      container: true,
+      image: true,
+      label: AppLocalizations.of(context).t('controlFeedStreamAlt'),
+      child: RepaintBoundary(
+        child: ValueListenableBuilder<ui.Image?>(
+          valueListenable: image,
+          builder: (context, frame, _) => RotatedBox(
+            quarterTurns: quarterTurns,
+            child: SizedBox.expand(
+              child: RawImage(image: frame, fit: BoxFit.contain),
+            ),
+          ),
         ),
       ),
     );

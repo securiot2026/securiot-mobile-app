@@ -8,7 +8,10 @@ import 'package:securiot_mobile/core/api/device_control_repository.dart';
 import 'package:securiot_mobile/screens/devices/live_stream_controller.dart';
 
 class _Camera {
-  final frames = StreamController<Uint8List>();
+  _Camera({bool sync = false})
+    : frames = StreamController<Uint8List>(sync: sync);
+
+  final StreamController<Uint8List> frames;
   bool closed = false;
   bool aborted = false;
   int quarterTurns = 3;
@@ -43,6 +46,9 @@ class _Harness {
   final cameras = <_Camera>[];
   Object? openError;
 
+  /// Delivers frames synchronously, like several parsed from one network chunk.
+  bool burst = false;
+
   /// When set, open calls wait for this before they resolve.
   Completer<void>? openGate;
 
@@ -61,7 +67,7 @@ class _Harness {
 
   Future<CameraStream> _open(Future<void> abort) async {
     opens++;
-    final camera = _Camera();
+    final camera = _Camera(sync: burst);
     abort.then((_) => camera.aborted = true);
     cameras.add(camera);
     await openGate?.future;
@@ -158,6 +164,23 @@ void main() {
     await _flush(tester);
     expect(h.decoded, [1, 4]);
     expect(h.controller.image.value, same(h.images.last));
+    h.dispose();
+  });
+
+  testWidgets('decodes only the newest frame of one network chunk', (
+    tester,
+  ) async {
+    final h = await _Harness.create(tester);
+    h.burst = true;
+    h.controller.ensureRunning();
+    await _flush(tester);
+
+    for (final id in [1, 2, 3]) {
+      h.camera.send(id);
+    }
+    await _flush(tester);
+
+    expect(h.decoded, [3]);
     h.dispose();
   });
 
