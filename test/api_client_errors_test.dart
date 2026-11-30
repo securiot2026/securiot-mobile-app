@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:securiot_mobile/core/api/api_client.dart';
 import 'package:securiot_mobile/core/api/api_exception.dart';
+import 'package:securiot_mobile/core/api/device_control_repository.dart';
 import 'package:securiot_mobile/core/i18n/app_localizations.dart';
 import 'package:securiot_mobile/core/i18n/error_localizer.dart';
 import 'package:securiot_mobile/core/storage/secure_storage.dart';
@@ -43,7 +47,255 @@ Future<ApiException> _thrownBy(ApiClient client) async {
   fail('Expected an ApiException');
 }
 
+/// A repository whose stream request is answered by [answer].
+DeviceControlRepository _streamingRepository(
+  Future<http.StreamedResponse> Function(http.BaseRequest request) answer,
+) {
+  return DeviceControlRepository(
+    apiClient: ApiClient(
+      httpClient: MockClient.streaming((request, _) => answer(request)),
+      storage: _FakeStorage(),
+    ),
+  );
+}
+
+const _liveHeaders = {
+  // Production sends no space after the semicolon.
+  'content-type': 'multipart/x-mixed-replace;boundary=securiot-frame',
+  'x-camera-rotation': '90',
+};
+
+List<int> _streamPart(List<int> frame) => [
+  ...latin1.encode(
+    '--securiot-frame\r\nContent-Type: image/jpeg\r\n'
+    'Content-Length: ${frame.length}\r\n\r\n',
+  ),
+  ...frame,
+  ...latin1.encode('\r\n'),
+];
+
+Future<ApiException> _streamFailure(
+  Future<http.StreamedResponse> Function(http.BaseRequest request) answer,
+) async {
+  try {
+    await _streamingRepository(answer).openCameraStream('camera');
+  } on ApiException catch (e) {
+    return e;
+  }
+  fail('Expected an ApiException');
+}
+
 void main() {
+  group('camera stream request', () {
+    test('is an authenticated abortable GET on the device stream route', () async {
+      late http.BaseRequest sent;
+      final repository = _streamingRepository((request) async {
+        sent = request;
+        return http.StreamedResponse(
+          const Stream.empty(),
+          200,
+          headers: _liveHeaders,
+        );
+      });
+
+      final stream = await repository.openCameraStream('camera');
+      stream.close();
+
+      expect(sent.method, 'GET');
+      expect(sent.url.path, endsWith('/devices/camera/stream'));
+      expect(sent.headers['authorization'], 'Bearer test-token');
+      expect(
+        sent.headers.keys.map((key) => key.toLowerCase()),
+        isNot(contains('content-type')),
+      );
+      expect(sent, isA<http.AbortableRequest>());
+      // The bearer token must never follow a redirect to another host.
+      expect(sent.followRedirects, isFalse);
+    });
+
+    test('parses frames and reads the rotation', () async {
+      final repository = _streamingRepository(
+        (_) async => http.StreamedResponse(
+          Stream.fromIterable([
+            _streamPart([0xFF, 0xD8, 1, 0xFF, 0xD9]),
+            _streamPart([0xFF, 0xD8, 2, 0xFF, 0xD9]),
+          ]),
+          200,
+          headers: _liveHeaders,
+        ),
+      );
+
+      final stream = await repository.openCameraStream('camera');
+      final frames = await stream.frames.toList();
+      stream.close();
+
+      expect(stream.quarterTurns, 3);
+      expect(frames, [
+        Uint8List.fromList([0xFF, 0xD8, 1, 0xFF, 0xD9]),
+        Uint8List.fromList([0xFF, 0xD8, 2, 0xFF, 0xD9]),
+      ]);
+    });
+
+    final rotations = <String?, int>{
+      '0': 0,
+      '90': 3,
+      '180': 2,
+      '270': 1,
+      ' 90 ': 3,
+      null: 0,
+      '': 0,
+      '45': 0,
+      '-90': 0,
+      '450': 0,
+      '90.0': 0,
+      'left': 0,
+    };
+    for (final entry in rotations.entries) {
+      test('rotation header "${entry.key}" maps to ${entry.value} quarter turns', () async {
+        final repository = _streamingRepository(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            200,
+            headers: {
+              'content-type': 'multipart/x-mixed-replace; boundary=securiot-frame',
+              if (entry.key != null) 'x-camera-rotation': entry.key!,
+            },
+          ),
+        );
+
+        final stream = await repository.openCameraStream('camera');
+        stream.close();
+
+        expect(stream.quarterTurns, entry.value);
+      });
+    }
+
+    test('401 maps to session expired', () async {
+      final e = await _streamFailure(
+        (_) async => http.StreamedResponse(const Stream.empty(), 401),
+      );
+
+      expect(e.kind, ApiErrorKind.sessionExpired);
+      expect(e.isAuthError, isTrue);
+    });
+
+    test('a busy stream (503) maps to edgeUnreachable with its status', () async {
+      final e = await _streamFailure(
+        (_) async => http.StreamedResponse(const Stream.empty(), 503),
+      );
+
+      expect(e.kind, ApiErrorKind.edgeUnreachable);
+      expect(e.statusCode, 503);
+    });
+
+    test('shares the failure classification of the JSON calls', () async {
+      final e = await _streamFailure(
+        (_) async => http.StreamedResponse(
+          Stream.value(
+            utf8.encode(jsonEncode({'error': 'edgeUrl not configured'})),
+          ),
+          400,
+        ),
+      );
+
+      expect(e.kind, ApiErrorKind.edgeNotConfigured);
+      expect(e.statusCode, 400);
+    });
+
+    test('stops reading an oversized error body', () async {
+      var chunks = 0;
+      Stream<List<int>> endless() async* {
+        while (true) {
+          chunks++;
+          yield List.filled(1024, 0x61);
+        }
+      }
+
+      final e = await _streamFailure(
+        (_) async => http.StreamedResponse(endless(), 500),
+      );
+
+      expect(e.kind, ApiErrorKind.generic);
+      expect(chunks, lessThan(32));
+    });
+
+    for (final contentType in [null, 'text/html', 'image/jpeg', 'multipart/form-data']) {
+      test('a 200 with content type $contentType is rejected and released', () async {
+        var cancelled = false;
+        final body = StreamController<List<int>>(
+          onCancel: () => cancelled = true,
+        );
+
+        final e = await _streamFailure(
+          (_) async => http.StreamedResponse(
+            body.stream,
+            200,
+            headers: {if (contentType != null) 'content-type': contentType},
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(e.kind, ApiErrorKind.generic);
+        expect(e.statusCode, 200);
+        expect(cancelled, isTrue);
+      });
+    }
+
+    test('socket and client failures map to network', () async {
+      for (final failure in <Exception>[
+        const SocketException('offline'),
+        http.ClientException('reset'),
+        http.RequestAbortedException(),
+      ]) {
+        final e = await _streamFailure((_) async => throw failure);
+        expect(e.kind, ApiErrorKind.network, reason: '$failure');
+      }
+    });
+
+    test('close releases a body that nobody listened to and aborts', () async {
+      var cancelled = false;
+      var aborted = false;
+      final body = StreamController<List<int>>(
+        onCancel: () => cancelled = true,
+      );
+      final repository = _streamingRepository((request) async {
+        (request as http.AbortableRequest).abortTrigger!.then(
+          (_) => aborted = true,
+        );
+        return http.StreamedResponse(body.stream, 200, headers: _liveHeaders);
+      });
+
+      final stream = await repository.openCameraStream('camera');
+      stream.close();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(cancelled, isTrue);
+      expect(aborted, isTrue);
+    });
+
+    test('the caller abort trigger reaches the request', () async {
+      final abort = Completer<void>();
+      var aborted = false;
+      final repository = _streamingRepository((request) async {
+        (request as http.AbortableRequest).abortTrigger!.then(
+          (_) => aborted = true,
+        );
+        return http.StreamedResponse(
+          const Stream.empty(),
+          200,
+          headers: _liveHeaders,
+        );
+      });
+
+      await repository.openCameraStream('camera', abortTrigger: abort.future);
+      expect(aborted, isFalse);
+      abort.complete();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(aborted, isTrue);
+    });
+  });
+
   test('face enrollment uploads thirty images with the current bearer token', () async {
     final client = ApiClient(
       httpClient: MockClient((request) async {
