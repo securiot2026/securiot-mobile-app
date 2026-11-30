@@ -958,6 +958,8 @@ class FeedCardState extends State<FeedCard> with AutomaticKeepAliveClientMixin {
     const style = TextStyle(color: AppColors.textoMute, fontSize: 13);
 
     return Row(
+      // The icon stays on the first line when the texts wrap.
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (icon != null) ...[
           Icon(icon, size: 16, color: color),
