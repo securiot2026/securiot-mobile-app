@@ -41,6 +41,44 @@ Default (`lib/core/api/api_config.dart`) is `http://10.0.2.2:3000/api/v1`.
 a physical device or iOS simulator, pass the host machine's real LAN IP or
 the deployed API URL via `--dart-define` instead.
 
+## Live video
+
+The device control screen plays the camera stream by default.
+
+- It reads `GET /api/v1/devices/:id/stream` with the session token. The Cloud
+  API proxies the MJPEG stream from the Edge, and the `X-Camera-Rotation`
+  header tells the app how to turn the picture.
+- While video plays, the app stops asking for snapshots. Zone occupancy keeps
+  updating.
+- The stream takes one viewer at a time. If it answers 503, fails, shows
+  nothing for 7 seconds or stalls for 5, the app shows snapshots from
+  `GET /api/v1/devices/:id/frame` once a second. It retries after 2 seconds if
+  the last session showed video, and after 15 seconds if it did not.
+- Face boxes only come with snapshots. "Show face recognition" switches to
+  them and "Switch to smooth video" switches back. Face enrollment also uses
+  snapshots while it is open.
+- Video stops when the app goes to the background or you leave the screen.
+  "Pause live video" freezes the picture. If the phone removes animations or
+  reduces motion, the screen starts paused on one snapshot.
+
+To check it on a phone:
+
+1. Build the app with `API_BASE_URL` pointing at the production API, then open
+   a device whose camera is online.
+2. Within 7 seconds the status under the picture should read "Live video", with
+   the picture upright.
+3. Press "Pause live video", wait a few seconds, then resume.
+4. Send the app to the background and bring it back.
+5. Unplug the camera. The screen should fall back to snapshots after about
+   5 seconds.
+6. Open the same device in the Web App at the same time. One of the two gets
+   the video and the other shows snapshots.
+7. Write down the frame rate you see.
+
+Nobody has measured the frame rate or checked this behavior on a phone yet.
+Without the app, the production stream sent about 30 frames per second at
+320x240 through the tunnel.
+
 ## Development
 
 ```bash
