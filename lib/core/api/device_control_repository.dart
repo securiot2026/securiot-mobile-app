@@ -1,5 +1,24 @@
+import 'dart:typed_data';
+
 import '../../models/command_status.dart';
 import 'api_client.dart';
+import 'mjpeg_parser.dart';
+
+/// One open camera stream. [close] ends it and frees the viewer slot.
+class CameraStream {
+  const CameraStream({
+    required this.frames,
+    required this.close,
+    this.quarterTurns = 0,
+  });
+
+  /// JPEG frames in arrival order.
+  final Stream<Uint8List> frames;
+  final void Function() close;
+
+  /// Clockwise quarter turns a `RotatedBox` needs to show a frame upright.
+  final int quarterTurns;
+}
 
 /// CTRL-01/02/03/05, FEED-02/05 and EXTR-02: manual actuator commands,
 /// their delivery status, the live frame, and the zone occupancy counter —
@@ -58,6 +77,33 @@ class DeviceControlRepository {
     final json = await _api.getOne('devices/$deviceId/frame');
     return LatestFrame.fromJson(json);
   }
+
+  /// The camera's MJPEG stream, proxied by the Cloud API. It serves one
+  /// viewer at a time and answers 503 while another viewer holds it.
+  Future<CameraStream> openCameraStream(
+    String deviceId, {
+    Future<void>? abortTrigger,
+  }) async {
+    final stream = await _api.openStream(
+      'devices/$deviceId/stream',
+      contentType: 'multipart/x-mixed-replace',
+      abortTrigger: abortTrigger,
+    );
+    return CameraStream(
+      frames: stream.bytes.expand(MjpegParser().add),
+      close: stream.close,
+      quarterTurns: _quarterTurns(stream.headers['x-camera-rotation']),
+    );
+  }
+
+  /// `X-Camera-Rotation` says how many degrees the viewer turns the raw frame
+  /// counterclockwise. Anything but 90, 180 or 270 means no turn.
+  static int _quarterTurns(String? rotation) => switch (rotation?.trim()) {
+    '90' => 3,
+    '180' => 2,
+    '270' => 1,
+    _ => 0,
+  };
 
   Future<int> enrollFace(
     String deviceId,

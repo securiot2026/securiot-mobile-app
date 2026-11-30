@@ -230,7 +230,7 @@ void main() {
           (_) async => http.StreamedResponse(
             body.stream,
             200,
-            headers: {if (contentType != null) 'content-type': contentType},
+            headers: {'content-type': ?contentType},
           ),
         );
         await Future<void>.delayed(Duration.zero);
