@@ -98,8 +98,9 @@ class _DeviceControlScreenState extends State<DeviceControlScreen> {
     try {
       final occupancy = await _repository.getOccupancy(widget.deviceId);
       if (!mounted) return;
-      if (_occupancy?.count == occupancy.count && !_occupancyUnavailable)
+      if (_occupancy?.count == occupancy.count && !_occupancyUnavailable) {
         return;
+      }
       setState(() {
         _occupancy = occupancy;
         _occupancyUnavailable = false;
@@ -311,7 +312,11 @@ class _DeviceControlScreenState extends State<DeviceControlScreen> {
 /// D-07: announced, dismissible error banner. Icon plus text (never color
 /// alone) and a dismiss control at the minimum touch target.
 class ErrorBanner extends StatelessWidget {
-  const ErrorBanner({required this.message, required this.onDismiss});
+  const ErrorBanner({
+    super.key,
+    required this.message,
+    required this.onDismiss,
+  });
 
   final String message;
   final VoidCallback onDismiss;
@@ -370,7 +375,7 @@ class ErrorBanner extends StatelessWidget {
 }
 
 class FaceOverlay extends StatelessWidget {
-  const FaceOverlay({required this.image, required this.faces});
+  const FaceOverlay({super.key, required this.image, required this.faces});
 
   final ui.Image image;
   final List<FaceRecognition> faces;
@@ -469,6 +474,7 @@ class FacePainter extends CustomPainter {
 
 class FeedCard extends StatefulWidget {
   const FeedCard({
+    super.key,
     required this.deviceId,
     required this.repository,
     required this.occupancy,
@@ -572,10 +578,11 @@ class FeedCardState extends State<FeedCard> {
         _errorMessage = _feedErrorFor(e);
       });
     } on Exception {
-      if (mounted)
+      if (mounted) {
         setState(
           () => _errorMessage = (l10n) => l10n.t('controlFeedLoadError'),
         );
+      }
     } finally {
       _polling = false;
     }
@@ -583,8 +590,9 @@ class FeedCardState extends State<FeedCard> {
 
   Future<void> _submitEnrollment() async {
     final name = _enrollmentName.text.trim();
-    if (_uploading || _samples.length != _enrollmentSamples || name.isEmpty)
+    if (_uploading || _samples.length != _enrollmentSamples || name.isEmpty) {
       return;
+    }
     setState(() {
       _uploading = true;
       _enrollmentMessage = null;
@@ -839,14 +847,15 @@ class FeedCardState extends State<FeedCard> {
 }
 
 class StatusLabel extends StatelessWidget {
-  const StatusLabel({required this.status});
+  const StatusLabel({super.key, required this.status});
 
   final CommandDeliveryStatus? status;
 
   @override
   Widget build(BuildContext context) {
-    if (status == null || status == CommandDeliveryStatus.none)
+    if (status == null || status == CommandDeliveryStatus.none) {
       return const SizedBox.shrink();
+    }
     final l10n = AppLocalizations.of(context);
     final delivered = status == CommandDeliveryStatus.delivered;
     final label = l10n.t(
@@ -999,6 +1008,7 @@ class PanTiltCard extends StatelessWidget {
 
 class ToggleControlCard extends StatelessWidget {
   const ToggleControlCard({
+    super.key,
     required this.titleKey,
     required this.icon,
     required this.value,
@@ -1057,6 +1067,7 @@ class ToggleControlCard extends StatelessWidget {
 /// lines at large text scale instead of overflowing.
 class DoorCard extends StatelessWidget {
   const DoorCard({
+    super.key,
     required this.status,
     required this.onOpen,
     required this.onClose,
